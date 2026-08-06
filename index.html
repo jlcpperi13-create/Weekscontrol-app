@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>weekscontrol</title>
+<style>
+  :root{
+    --bg:#0f1115; --card:#171a21; --border:#262b36; --text:#eef1f6; --muted:#8a90a0;
+    --teal:#2dd4bf; --teal-dark:#14b8a6; --danger:#f87171; --radius:14px;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; -webkit-font-smoothing:antialiased;}
+  #app{max-width:480px; margin:0 auto; min-height:100vh; padding:20px 18px 60px;}
+  .card{background:var(--card); border:1px solid var(--border); border-radius:var(--radius); padding:18px; margin-bottom:14px;}
+  .title{font-size:22px; font-weight:700; margin:6px 0 4px;}
+  .sub{color:var(--muted); font-size:13px; margin-bottom:18px;}
+  label{display:block; font-size:12px; color:var(--muted); margin-bottom:6px; margin-top:12px;}
+  input,select{width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:#0d0f14; color:var(--text); font-size:15px;}
+  input:focus,select:focus{outline:none; border-color:var(--teal);}
+  .btn{display:block; width:100%; padding:13px; border-radius:10px; border:none; font-size:15px; font-weight:600; cursor:pointer; margin-top:16px;}
+  .btn-primary{background:var(--teal); color:#04211c;}
+  .btn-primary:active{background:var(--teal-dark);}
+  .btn-ghost{background:transparent; color:var(--muted); border:1px solid var(--border);}
+  .btn-danger{background:transparent; color:var(--danger); border:1px solid var(--danger);}
+  .link{color:var(--teal); text-align:center; font-size:13px; margin-top:16px; cursor:pointer;}
+  .error{color:var(--danger); font-size:13px; margin-top:10px; display:none;}
+  .badge{display:inline-block; background:#0d0f14; border:1px solid var(--border); color:var(--muted); font-size:12px; padding:4px 10px; border-radius:999px; margin-bottom:10px;}
+  .row-between{display:flex; justify-content:space-between; align-items:center;}
+  .entry{border-bottom:1px solid var(--border); padding:10px 0;}
+  .entry:last-child{border-bottom:none;}
+  .entry-top{display:flex; justify-content:space-between; font-size:14px;}
+  .entry-meta{color:var(--muted); font-size:12px; margin-top:2px;}
+  .loading{text-align:center; color:var(--muted); padding:40px 0;}
+  .hidden{display:none;}
+</style>
+</head>
+<body>
+<div id="app"><div class="loading">Cargando...</div></div>
+
+<script type="module">
+import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, createUserWithEmailAndPassword,
+  signInWithEmailAndPassword, signOut
+} from "https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js";
+import {
+  getFirestore, doc, getDoc, getDocs, setDoc, collection, addDoc, query, orderBy,
+  onSnapshot, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore.js";
+
+// --- Config de tu proyecto weekscontrol ---
+const firebaseConfig = {
+  apiKey: "AIzaSyAG2G9dF5TEdrD2_t6MMsKs2uiJGnzr8ro",
+  authDomain: "weekscontrol.firebaseapp.com",
+  projectId: "weekscontrol",
+  storageBucket: "weekscontrol.firebasestorage.app",
+  messagingSenderId: "875962319571",
+  appId: "1:875962319571:web:e62b0049de71aa0d7a0a26"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+/* ---------- ESTADO ---------- */
+let state = {
+  view: 'loading',      // loading | login | register | dashboard
+  user: null,            // objeto de Firebase Auth
+  empresaId: null,
+  conductorId: null,
+  rol: null,              // 'admin' | 'conductor'
+  empresaNombre: '',
+  viajes: [],
+  error: '',
+  unsubViajes: null,
+  registrando: false,    // true mientras se crean empresa/conductor/usuario tras el alta
+  empresaCodigo: '',
+  conductores: [],
+  unsubConductores: null,
+  ultimoConductorCreado: null, // {nombre, clave} para mostrar una sola vez tras crearlo
+  // --- login de conductor por código ---
+  loginConductorPaso: 'codigo', // 'codigo' | 'datos'
+  loginConductorEmpresaId: null,
+  loginConductorCodigo: '',
+  directorioConductores: [],
+};
+
+const el = document.getElementById('app');
+
+/* ---------- AUTH: escuchar sesión ---------- */
+onAuthStateChanged(auth, async (user) => {
+  if(state.registrando) return; // el flujo de registro gestiona su propia transición de pantalla
+  if(user){
+    state.user = user;
+    await cargarPerfil(user.uid);
+  } else {
+    state.user = null;
+    state.empresaId = null;
+    state.conductorId = null;
+    state.rol = null;
+    state.empresaCodigo = '';
+    state.conductores = [];
+    state.ultimoConductorCreado = null;
+    state.loginConductorPaso = 'codigo';
+    state.loginConductorEmpresaId = null;
+    state.directorioConductores = [];
+    if(state.unsubViajes){ state.unsubViajes(); state.unsubViajes = null; }
+    if(state.unsubConductores){ state.unsubConductores(); state.unsubConductores = null; }
+    state.view = 'login';
+    render();
+  }
+});
+
+/* Busca en /usuarios/{uid} a qué empresa y conductor pertenece este login */
+async function cargarPerfil(uid){
+  try{
+    const usuarioSnap = await getDoc(doc(db, 'usuarios', uid));
+    if(!usuarioSnap.exists()){
+      state.error = 'Esta cuenta no está vinculada a ninguna empresa todavía.';
+      state.view = 'login';
+      await signOut(auth);
+      render();
+      return;
+    }
+    const { empresaId, conductorId, rol } = usuarioSnap.data();
+    state.empresaId = empresaId;
+    state.conductorId = conductorId;
+    state.rol = rol;
+
+    const empresaSnap = await getDoc(doc(db, 'empresas', empresaId));
+    state.empresaNombre = empresaSnap.exists() ? (empresaSnap.data().nombre || '') : '';
+    state.empresaCodigo = empresaSnap.exists() ? (empresaSnap.data().codigo || '') : '';
+
+    escucharViajes();
+    if(state.rol === 'admin') escucharConductores();
+    state.view = 'dashboard';
+    render();
+  } catch(err){
+    console.error(err);
+    state.error = 'Error cargando el perfil: ' + err.message;
+    state.view = 'login';
+    render();
+  }
+}
+
+function generarCodigo(){
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // sin O/0 ni I/1, para evitar confusiones al dictarlo
+  let s = '';
+  for(let i=0;i<6;i++) s += chars[Math.floor(Math.random()*chars.length)];
+  return s;
+}
+
+/* Crea una cuenta de Auth para un tercero (conductor) SIN cerrar la sesión del admin,
+   usando una instancia secundaria y temporal de Firebase que se destruye al terminar. */
+async function crearCuentaAuthSecundaria(email, password){
+  const secondaryApp = initializeApp(firebaseConfig, 'secundaria-' + Date.now());
+  const secondaryAuth = getAuth(secondaryApp);
+  try{
+    const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+    const uid = cred.user.uid;
+    await signOut(secondaryAuth);
+    return uid;
+  } finally {
+    await deleteApp(secondaryApp);
+  }
+}
+
+/* ---------- REGISTRO: crea empresa nueva + primer usuario admin ---------- */
+async function registrarEmpresa(nombreEmpresa, email, password){
+  state.error = '';
+  state.registrando = true;
+  try{
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    const uid = cred.user.uid;
+    const codigo = generarCodigo();
+
+    // 1) Crear la empresa
+    const empresaRef = doc(collection(db, 'empresas'));
+    await setDoc(empresaRef, {
+      nombre: nombreEmpresa,
+      ownerUid: uid,
+      codigo,
+      creadoEn: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'codigos', codigo), { empresaId: empresaRef.id });
+
+    // 2) Crear el conductor/admin dentro de la empresa (conductorId = uid)
+    await setDoc(doc(db, 'empresas', empresaRef.id, 'conductores', uid), {
+      uid,
+      nombre: nombreEmpresa,
+      email,
+      rol: 'admin',
+      creadoEn: serverTimestamp(),
+    });
+
+    // 3) Mapear el usuario -> empresa/conductor para futuros logins
+    await setDoc(doc(db, 'usuarios', uid), {
+      empresaId: empresaRef.id,
+      conductorId: uid,
+      rol: 'admin',
+    });
+
+    // Ya está todo creado: pasamos al dashboard nosotros mismos, sin depender del listener
+    state.user = cred.user;
+    state.empresaId = empresaRef.id;
+    state.conductorId = uid;
+    state.rol = 'admin';
+    state.empresaNombre = nombreEmpresa;
+    state.empresaCodigo = codigo;
+    state.registrando = false;
+    escucharViajes();
+    escucharConductores();
+    state.view = 'dashboard';
+    render();
+  } catch(err){
+    console.error(err);
+    state.registrando = false;
+    state.error = traducirErrorAuth(err);
+    render();
+  }
+}
+
+async function iniciarSesion(email, password){
+  state.error = '';
+  try{
+    await signInWithEmailAndPassword(auth, email, password);
+  } catch(err){
+    console.error(err);
+    state.error = traducirErrorAuth(err);
+    render();
+  }
+}
+
+function traducirErrorAuth(err){
+  const c = err.code || '';
+  if(c.includes('email-already-in-use')) return 'Ese email ya está registrado.';
+  if(c.includes('invalid-email')) return 'Email no válido.';
+  if(c.includes('weak-password')) return 'La contraseña debe tener al menos 6 caracteres.';
+  if(c.includes('invalid-credential') || c.includes('wrong-password') || c.includes('user-not-found')) return 'Email o contraseña incorrectos.';
+  return err.message;
+}
+
+/* ---------- VIAJES: prueba de lectura/escritura en tiempo real ---------- */
+function escucharViajes(){
+  if(state.unsubViajes) state.unsubViajes();
+  const ref = collection(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes');
+  const q = query(ref, orderBy('creadoEn', 'desc'));
+  state.unsubViajes = onSnapshot(q, (snap) => {
+    state.viajes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if(state.view === 'dashboard') render();
+  }, (err) => {
+    console.error(err);
+    state.error = 'Error leyendo viajes: ' + err.message;
+    render();
+  });
+}
+
+async function anadirViajeTest(importe){
+  const ref = collection(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes');
+  await addDoc(ref, {
+    importe: +importe || 0,
+    fecha: new Date().toISOString().slice(0,10),
+    creadoEn: serverTimestamp(),
+  });
+}
+
+/* ---------- CONDUCTORES (gestión por el admin) ---------- */
+function escucharConductores(){
+  if(state.unsubConductores) state.unsubConductores();
+  const ref = collection(db, 'empresas', state.empresaId, 'conductores');
+  state.unsubConductores = onSnapshot(ref, (snap) => {
+    state.conductores = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if(state.view === 'dashboard') render();
+  });
+}
+
+async function anadirConductor(nombre, clave){
+  state.error = '';
+  if(!nombre.trim()){ state.error = 'Ponle un nombre al conductor.'; render(); return; }
+  if(!clave || clave.length < 4){ state.error = 'La clave debe tener al menos 4 caracteres.'; render(); return; }
+  try{
+    const tempId = crypto.randomUUID ? crypto.randomUUID() : (Date.now() + Math.random()).toString(36);
+    const emailInterno = `${tempId}@${state.empresaId}.weekscontrol.app`;
+    const uid = await crearCuentaAuthSecundaria(emailInterno, clave);
+
+    await setDoc(doc(db, 'empresas', state.empresaId, 'conductores', uid), {
+      uid, nombre: nombre.trim(), rol: 'conductor', creadoEn: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'empresas', state.empresaId, 'conductoresDirectorio', uid), {
+      nombre: nombre.trim(), email: emailInterno,
+    });
+    await setDoc(doc(db, 'usuarios', uid), {
+      empresaId: state.empresaId, conductorId: uid, rol: 'conductor',
+    });
+
+    state.ultimoConductorCreado = { nombre: nombre.trim(), clave };
+    render();
+  } catch(err){
+    console.error(err);
+    state.error = 'No se pudo crear el conductor: ' + err.message;
+    render();
+  }
+}
+
+/* ---------- LOGIN DE CONDUCTOR POR CÓDIGO DE EMPRESA ---------- */
+async function buscarEmpresaPorCodigo(codigo){
+  state.error = '';
+  const cod = codigo.trim().toUpperCase();
+  if(!cod){ state.error = 'Escribe el código de empresa.'; render(); return; }
+  try{
+    const codSnap = await getDoc(doc(db, 'codigos', cod));
+    if(!codSnap.exists()){ state.error = 'Código de empresa no encontrado.'; render(); return; }
+    const empresaId = codSnap.data().empresaId;
+    const dirSnap = await getDocs(collection(db, 'empresas', empresaId, 'conductoresDirectorio'));
+    const lista = dirSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if(lista.length === 0){ state.error = 'Esta empresa todavía no tiene conductores dados de alta.'; render(); return; }
+    state.loginConductorEmpresaId = empresaId;
+    state.loginConductorCodigo = cod;
+    state.directorioConductores = lista;
+    state.loginConductorPaso = 'datos';
+    render();
+  } catch(err){
+    console.error(err);
+    state.error = 'Error buscando la empresa: ' + err.message;
+    render();
+  }
+}
+
+async function loginConductor(conductorId, clave){
+  state.error = '';
+  const c = state.directorioConductores.find(x => x.id === conductorId);
+  if(!c){ state.error = 'Selecciona tu nombre.'; render(); return; }
+  if(!clave){ state.error = 'Escribe tu clave.'; render(); return; }
+  await iniciarSesion(c.email, clave);
+}
+
+/* ---------- RENDER ---------- */
+function render(){
+  if(state.view === 'loading'){
+    el.innerHTML = `<div class="loading">Cargando...</div>`;
+    return;
+  }
+  if(state.view === 'login'){
+    el.innerHTML = `
+      <div class="title">weekscontrol</div>
+      <div class="sub">Gestión de flotas de transporte</div>
+      <div class="card">
+        <div class="title" style="font-size:17px;">Iniciar sesión</div>
+        <label>Email</label>
+        <input type="email" id="li-email" placeholder="tucorreo@empresa.com">
+        <label>Contraseña</label>
+        <input type="password" id="li-pass" placeholder="••••••••">
+        <button class="btn btn-primary" id="li-btn">Entrar</button>
+        <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+        <div class="link" id="go-register">¿Primera vez? Crea tu empresa</div>
+        <div class="link" id="go-login-conductor">¿Eres conductor? Entra con el código de tu empresa</div>
+      </div>
+    `;
+    document.getElementById('li-btn').onclick = () => {
+      const email = document.getElementById('li-email').value.trim();
+      const pass = document.getElementById('li-pass').value;
+      if(!email || !pass){ state.error = 'Rellena email y contraseña.'; render(); return; }
+      iniciarSesion(email, pass);
+    };
+    document.getElementById('go-register').onclick = () => { state.error=''; state.view = 'register'; render(); };
+    document.getElementById('go-login-conductor').onclick = () => {
+      state.error=''; state.loginConductorPaso='codigo'; state.view = 'login-conductor'; render();
+    };
+    return;
+  }
+
+  if(state.view === 'login-conductor'){
+    if(state.loginConductorPaso === 'codigo'){
+      el.innerHTML = `
+        <div class="title">Acceso conductor</div>
+        <div class="sub">Pide el código a tu empresa</div>
+        <div class="card">
+          <label>Código de empresa</label>
+          <input type="text" id="lc-codigo" placeholder="Ej. X7K2PL" style="text-transform:uppercase;" maxlength="6">
+          <button class="btn btn-primary" id="lc-buscar-btn">Continuar</button>
+          <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+          <div class="link" id="go-login">Volver</div>
+        </div>
+      `;
+      document.getElementById('lc-buscar-btn').onclick = () => {
+        buscarEmpresaPorCodigo(document.getElementById('lc-codigo').value);
+      };
+      document.getElementById('go-login').onclick = () => { state.error=''; state.view = 'login'; render(); };
+      return;
+    }
+    // paso 'datos'
+    el.innerHTML = `
+      <div class="title">Acceso conductor</div>
+      <div class="sub">Código: ${state.loginConductorCodigo}</div>
+      <div class="card">
+        <label>Tu nombre</label>
+        <select id="lc-nombre">
+          ${state.directorioConductores.map(c => `<option value="${c.id}">${c.nombre}</option>`).join('')}
+        </select>
+        <label>Tu clave</label>
+        <input type="password" id="lc-clave" placeholder="La clave que te dio tu jefe">
+        <button class="btn btn-primary" id="lc-entrar-btn">Entrar</button>
+        <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+        <div class="link" id="lc-cambiar-codigo">Usar otro código</div>
+      </div>
+    `;
+    document.getElementById('lc-entrar-btn').onclick = () => {
+      const id = document.getElementById('lc-nombre').value;
+      const clave = document.getElementById('lc-clave').value;
+      loginConductor(id, clave);
+    };
+    document.getElementById('lc-cambiar-codigo').onclick = () => {
+      state.error=''; state.loginConductorPaso='codigo'; render();
+    };
+    return;
+  }
+
+  if(state.view === 'register'){
+    el.innerHTML = `
+      <div class="title">Crear empresa</div>
+      <div class="sub">Esto te crea a ti como administrador</div>
+      <div class="card">
+        <label>Nombre de la empresa</label>
+        <input type="text" id="re-nombre" placeholder="Ej. Taxis García">
+        <label>Tu email</label>
+        <input type="email" id="re-email" placeholder="tucorreo@empresa.com">
+        <label>Contraseña</label>
+        <input type="password" id="re-pass" placeholder="Mínimo 6 caracteres">
+        <button class="btn btn-primary" id="re-btn">Crear empresa</button>
+        <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+        <div class="link" id="go-login">Ya tengo cuenta, iniciar sesión</div>
+      </div>
+    `;
+    document.getElementById('re-btn').onclick = () => {
+      const nombre = document.getElementById('re-nombre').value.trim();
+      const email = document.getElementById('re-email').value.trim();
+      const pass = document.getElementById('re-pass').value;
+      if(!nombre || !email || !pass){ state.error = 'Rellena todos los campos.'; render(); return; }
+      registrarEmpresa(nombre, email, pass);
+    };
+    document.getElementById('go-login').onclick = () => { state.error=''; state.view = 'login'; render(); };
+    return;
+  }
+
+  if(state.view === 'dashboard'){
+    el.innerHTML = `
+      <div class="row-between">
+        <div>
+          <div class="badge">${state.rol === 'admin' ? 'Administrador' : 'Conductor'}</div>
+          <div class="title" style="font-size:19px;">${state.empresaNombre || 'Tu empresa'}</div>
+        </div>
+      </div>
+      ${state.rol === 'admin' ? `
+      <div class="card">
+        <div class="title" style="font-size:15px;">Código de empresa</div>
+        <div class="sub" style="margin-bottom:8px;">Compártelo con tus conductores para que puedan entrar.</div>
+        <div style="font-size:24px; font-weight:700; letter-spacing:2px; color:var(--teal);">${state.empresaCodigo}</div>
+      </div>
+      <div class="card">
+        <div class="title" style="font-size:15px;">Añadir conductor</div>
+        <label>Nombre</label>
+        <input type="text" id="ac-nombre" placeholder="Ej. Juan Pérez">
+        <label>Clave (mínimo 4 caracteres)</label>
+        <input type="text" id="ac-clave" placeholder="Ej. 4821">
+        <button class="btn btn-primary" id="ac-btn">Añadir conductor</button>
+        <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+        ${state.ultimoConductorCreado ? `
+          <div class="notice-toggle" style="margin-top:12px; background:#0d0f14; border:1px solid var(--border); border-radius:10px; padding:12px;">
+            <div style="color:var(--teal); font-weight:600; margin-bottom:4px;">Conductor creado ✓</div>
+            <div style="font-size:13px;">Dale estos datos: código <b>${state.empresaCodigo}</b>, nombre <b>${state.ultimoConductorCreado.nombre}</b>, clave <b>${state.ultimoConductorCreado.clave}</b></div>
+          </div>
+        ` : ''}
+      </div>
+      <div class="card">
+        <div class="title" style="font-size:15px;">Conductores (${state.conductores.length})</div>
+        ${state.conductores.length === 0 ? '<div class="sub">Todavía no has añadido conductores.</div>' :
+          state.conductores.map(c => `
+            <div class="entry"><div class="entry-top"><span>${c.nombre}</span><span class="sub">${c.rol}</span></div></div>
+          `).join('')
+        }
+      </div>
+      ` : ''}
+      <div class="card">
+        <div class="title" style="font-size:15px;">Prueba de conexión Firestore</div>
+        <div class="sub" style="margin-bottom:8px;">Añade un viaje de prueba y comprueba que aparece en la lista de abajo en tiempo real.</div>
+        <label>Importe (€)</label>
+        <input type="number" step="0.01" id="vt-importe" placeholder="0.00">
+        <button class="btn btn-primary" id="vt-btn">Añadir viaje de prueba</button>
+      </div>
+      <div class="card">
+        <div class="title" style="font-size:15px;">Viajes (${state.viajes.length})</div>
+        ${state.viajes.length === 0 ? '<div class="sub">Todavía no hay viajes.</div>' :
+          state.viajes.map(v => `
+            <div class="entry">
+              <div class="entry-top"><span>€${(v.importe||0).toFixed(2)}</span><span>${v.fecha||''}</span></div>
+            </div>
+          `).join('')
+        }
+      </div>
+      <button class="btn btn-danger" id="logout-btn">Cerrar sesión</button>
+      <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
+    `;
+    document.getElementById('vt-btn').onclick = async () => {
+      const importe = document.getElementById('vt-importe').value;
+      await anadirViajeTest(importe);
+      document.getElementById('vt-importe').value = '';
+    };
+    document.getElementById('logout-btn').onclick = () => signOut(auth);
+    const acBtn = document.getElementById('ac-btn');
+    if(acBtn){
+      acBtn.onclick = () => {
+        const nombre = document.getElementById('ac-nombre').value;
+        const clave = document.getElementById('ac-clave').value;
+        anadirConductor(nombre, clave);
+      };
+    }
+    return;
+  }
+}
+</script>
+</body>
+</html>
