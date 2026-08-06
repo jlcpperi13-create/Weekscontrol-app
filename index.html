@@ -45,8 +45,8 @@ import {
   signInWithEmailAndPassword, signOut
 } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js";
 import {
-  getFirestore, doc, getDoc, getDocs, setDoc, collection, collectionGroup, addDoc,
-  deleteDoc, query, where, orderBy, onSnapshot, serverTimestamp
+  getFirestore, doc, getDoc, getDocs, setDoc, collection, addDoc, query, orderBy,
+  onSnapshot, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore.js";
 
 // --- Config de tu proyecto weekscontrol ---
@@ -84,10 +84,6 @@ let state = {
   loginConductorEmpresaId: null,
   loginConductorCodigo: '',
   directorioConductores: [],
-  // --- viajes (flota) ---
-  nuevoViajeGastos: [], // [{categoria, importe}] mientras se rellena el formulario
-  viajesFlota: [],       // todos los viajes de la empresa (solo admin)
-  unsubResumenFlota: null,
 };
 
 const el = document.getElementById('app');
@@ -109,11 +105,8 @@ onAuthStateChanged(auth, async (user) => {
     state.loginConductorPaso = 'codigo';
     state.loginConductorEmpresaId = null;
     state.directorioConductores = [];
-    state.nuevoViajeGastos = [];
-    state.viajesFlota = [];
     if(state.unsubViajes){ state.unsubViajes(); state.unsubViajes = null; }
     if(state.unsubConductores){ state.unsubConductores(); state.unsubConductores = null; }
-    if(state.unsubResumenFlota){ state.unsubResumenFlota(); state.unsubResumenFlota = null; }
     state.view = 'login';
     render();
   }
@@ -140,7 +133,7 @@ async function cargarPerfil(uid){
     state.empresaCodigo = empresaSnap.exists() ? (empresaSnap.data().codigo || '') : '';
 
     escucharViajes();
-    if(state.rol === 'admin'){ escucharConductores(); escucharResumenFlota(); }
+    if(state.rol === 'admin') escucharConductores();
     state.view = 'dashboard';
     render();
   } catch(err){
@@ -218,7 +211,6 @@ async function registrarEmpresa(nombreEmpresa, email, password){
     state.registrando = false;
     escucharViajes();
     escucharConductores();
-    escucharResumenFlota();
     state.view = 'dashboard';
     render();
   } catch(err){
@@ -249,13 +241,11 @@ function traducirErrorAuth(err){
   return err.message;
 }
 
-/* ---------- VIAJES DEL CONDUCTOR ---------- */
-const CATEGORIAS_GASTO = ['Dietas', 'Aparcamiento', 'Multas', 'Lavado', 'Otros'];
-
+/* ---------- VIAJES: prueba de lectura/escritura en tiempo real ---------- */
 function escucharViajes(){
   if(state.unsubViajes) state.unsubViajes();
   const ref = collection(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes');
-  const q = query(ref, orderBy('fechaSalida', 'desc'));
+  const q = query(ref, orderBy('creadoEn', 'desc'));
   state.unsubViajes = onSnapshot(q, (snap) => {
     state.viajes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     if(state.view === 'dashboard') render();
@@ -266,107 +256,13 @@ function escucharViajes(){
   });
 }
 
-function totalGastosViaje(v){
-  const gastos = Array.isArray(v.gastos) ? v.gastos.reduce((s,g)=>s+(+g.importe||0), 0) : 0;
-  return (+v.gasoilImporte||0) + (+v.adblueImporte||0) + (+v.peajes||0) + gastos;
-}
-
-function anadirLineaGasto(){
-  state.nuevoViajeGastos.push({ categoria: CATEGORIAS_GASTO[0], importe: '' });
-  render();
-}
-function quitarLineaGasto(idx){
-  state.nuevoViajeGastos.splice(idx, 1);
-  render();
-}
-
-async function guardarViaje(datos){
-  state.error = '';
-  if(!datos.fechaSalida){ state.error = 'Indica la fecha de salida.'; render(); return; }
-  try{
-    const ref = collection(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes');
-    await addDoc(ref, {
-      empresaId: state.empresaId,
-      conductorId: state.conductorId,
-      fechaSalida: datos.fechaSalida,
-      fechaRetorno: datos.fechaRetorno || datos.fechaSalida,
-      kmSalida: +datos.kmSalida || 0,
-      kmRetorno: +datos.kmRetorno || 0,
-      gasoilLitros: +datos.gasoilLitros || 0,
-      gasoilImporte: +datos.gasoilImporte || 0,
-      adblueLitros: +datos.adblueLitros || 0,
-      adblueImporte: +datos.adblueImporte || 0,
-      peajes: +datos.peajes || 0,
-      gastos: state.nuevoViajeGastos.filter(g=>g.importe).map(g=>({categoria:g.categoria, importe:+g.importe||0})),
-      facturado: +datos.facturado || 0,
-      creadoEn: serverTimestamp(),
-    });
-    state.nuevoViajeGastos = [];
-    render();
-  } catch(err){
-    console.error(err);
-    state.error = 'No se pudo guardar el viaje: ' + err.message;
-    render();
-  }
-}
-
-async function borrarViaje(id){
-  if(!confirm('¿Eliminar este viaje?')) return;
-  await deleteDoc(doc(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes', id));
-}
-window.borrarViaje = borrarViaje;
-
-/* ---------- RESUMEN DE FLOTA (admin) ---------- */
-function escucharResumenFlota(){
-  if(state.unsubResumenFlota) state.unsubResumenFlota();
-  const ref = collectionGroup(db, 'viajes');
-  const q = query(ref, where('empresaId', '==', state.empresaId));
-  state.unsubResumenFlota = onSnapshot(q, (snap) => {
-    state.viajesFlota = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    if(state.view === 'dashboard') render();
-  }, (err) => {
-    console.error(err);
-    state.error = 'Error cargando el resumen de flota: ' + err.message;
-    render();
+async function anadirViajeTest(importe){
+  const ref = collection(db, 'empresas', state.empresaId, 'conductores', state.conductorId, 'viajes');
+  await addDoc(ref, {
+    importe: +importe || 0,
+    fecha: new Date().toISOString().slice(0,10),
+    creadoEn: serverTimestamp(),
   });
-}
-
-function inicioSemanaActual(){
-  const hoy = new Date();
-  const dia = hoy.getDay(); // 0=domingo
-  const offset = dia === 0 ? -6 : 1 - dia; // lunes como inicio
-  const lunes = new Date(hoy);
-  lunes.setDate(hoy.getDate() + offset);
-  lunes.setHours(0,0,0,0);
-  return lunes;
-}
-
-function resumenFlotaSemanaActual(){
-  const lunes = inicioSemanaActual();
-  const domingo = new Date(lunes); domingo.setDate(lunes.getDate()+6); domingo.setHours(23,59,59,999);
-  const enSemana = state.viajesFlota.filter(v => {
-    const f = new Date(v.fechaSalida + 'T00:00:00');
-    return f >= lunes && f <= domingo;
-  });
-  const porConductor = {};
-  enSemana.forEach(v => {
-    const id = v.conductorId;
-    if(!porConductor[id]) porConductor[id] = {
-      conductorId: id, viajes: 0, gasoilLitros:0, gasoilImporte:0, adblueLitros:0, adblueImporte:0,
-      peajes:0, otrosGastos:0, facturado:0, gastosTotal:0,
-    };
-    const p = porConductor[id];
-    p.viajes++;
-    p.gasoilLitros += +v.gasoilLitros||0;
-    p.gasoilImporte += +v.gasoilImporte||0;
-    p.adblueLitros += +v.adblueLitros||0;
-    p.adblueImporte += +v.adblueImporte||0;
-    p.peajes += +v.peajes||0;
-    p.otrosGastos += Array.isArray(v.gastos) ? v.gastos.reduce((s,g)=>s+(+g.importe||0),0) : 0;
-    p.facturado += +v.facturado||0;
-    p.gastosTotal += totalGastosViaje(v);
-  });
-  return { lunes, domingo, porConductor: Object.values(porConductor) };
 }
 
 /* ---------- CONDUCTORES (gestión por el admin) ---------- */
@@ -437,77 +333,6 @@ async function loginConductor(conductorId, clave){
   if(!c){ state.error = 'Selecciona tu nombre.'; render(); return; }
   if(!clave){ state.error = 'Escribe tu clave.'; render(); return; }
   await iniciarSesion(c.email, clave);
-}
-
-function nuevoViajeFormHTML(){
-  return `
-  <div class="card">
-    <div class="title" style="font-size:15px;">Nuevo viaje</div>
-    <div class="row2" style="display:flex; gap:10px;">
-      <div style="flex:1;"><label>Fecha salida</label><input type="date" id="gv-fecha-salida"></div>
-      <div style="flex:1;"><label>Fecha retorno</label><input type="date" id="gv-fecha-retorno"></div>
-    </div>
-    <div class="row2" style="display:flex; gap:10px;">
-      <div style="flex:1;"><label>Km salida</label><input type="number" id="gv-km-salida" placeholder="0"></div>
-      <div style="flex:1;"><label>Km retorno</label><input type="number" id="gv-km-retorno" placeholder="0"></div>
-    </div>
-    <div class="row2" style="display:flex; gap:10px;">
-      <div style="flex:1;"><label>Gasoil (litros)</label><input type="number" step="0.01" id="gv-gasoil-litros" placeholder="0"></div>
-      <div style="flex:1;"><label>Gasoil (€ pagados)</label><input type="number" step="0.01" id="gv-gasoil-importe" placeholder="0.00"></div>
-    </div>
-    <div class="row2" style="display:flex; gap:10px;">
-      <div style="flex:1;"><label>AdBlue (litros)</label><input type="number" step="0.01" id="gv-adblue-litros" placeholder="0"></div>
-      <div style="flex:1;"><label>AdBlue (€ pagados)</label><input type="number" step="0.01" id="gv-adblue-importe" placeholder="0.00"></div>
-    </div>
-    <label>Peajes (€)</label>
-    <input type="number" step="0.01" id="gv-peajes" placeholder="0.00">
-
-    <label style="margin-top:16px;">Otros gastos</label>
-    ${state.nuevoViajeGastos.map((g, idx) => `
-      <div style="display:flex; gap:8px; margin-top:8px; align-items:center;">
-        <select class="gasto-cat" data-idx="${idx}" style="flex:1;">
-          ${CATEGORIAS_GASTO.map(c => `<option value="${c}" ${g.categoria===c?'selected':''}>${c}</option>`).join('')}
-        </select>
-        <input class="gasto-importe" data-idx="${idx}" type="number" step="0.01" value="${g.importe}" placeholder="0.00" style="flex:1;">
-        <span class="gasto-quitar" data-idx="${idx}" style="color:var(--danger); cursor:pointer; padding:0 4px;">✕</span>
-      </div>
-    `).join('')}
-    <button class="btn btn-ghost" id="gv-add-gasto" type="button">+ Añadir gasto</button>
-
-    <label style="margin-top:16px;">Facturado (€)</label>
-    <input type="number" step="0.01" id="gv-facturado" placeholder="0.00">
-
-    <button class="btn btn-primary" id="gv-btn">Guardar viaje</button>
-  </div>`;
-}
-
-function resumenFlotaHTML(){
-  const { lunes, domingo, porConductor } = resumenFlotaSemanaActual();
-  const nombreDe = (id) => (state.conductores.find(c => c.id === id) || {}).nombre || '—';
-  const fmtFecha = (d) => d.toLocaleDateString('es-ES', {day:'2-digit', month:'2-digit'});
-  const totales = porConductor.reduce((t,p) => ({
-    facturado: t.facturado + p.facturado, gastosTotal: t.gastosTotal + p.gastosTotal,
-  }), { facturado:0, gastosTotal:0 });
-  return `
-  <div class="card">
-    <div class="title" style="font-size:15px;">Resumen semanal de la flota</div>
-    <div class="sub" style="margin-bottom:8px;">Semana del ${fmtFecha(lunes)} al ${fmtFecha(domingo)}</div>
-    ${porConductor.length === 0 ? '<div class="sub">Todavía no hay viajes esta semana.</div>' :
-      porConductor.map(p => `
-        <div class="entry">
-          <div class="entry-top"><span>${nombreDe(p.conductorId)}</span><span>${p.viajes} viaje${p.viajes===1?'':'s'}</span></div>
-          <div class="entry-meta">Facturado €${p.facturado.toFixed(2)} · Gastos €${p.gastosTotal.toFixed(2)}</div>
-          <div class="entry-meta">Gasoil ${p.gasoilLitros.toFixed(0)}L / €${p.gasoilImporte.toFixed(2)} · AdBlue ${p.adblueLitros.toFixed(0)}L / €${p.adblueImporte.toFixed(2)} · Peajes €${p.peajes.toFixed(2)} · Otros €${p.otrosGastos.toFixed(2)}</div>
-          <div class="entry-top" style="margin-top:4px;"><span>Cierre</span><span style="color:${(p.facturado-p.gastosTotal)>=0?'var(--teal)':'var(--danger)'}; font-weight:700;">€${(p.facturado-p.gastosTotal).toFixed(2)}</span></div>
-        </div>
-      `).join('')
-    }
-    ${porConductor.length > 0 ? `
-      <div class="entry-top" style="margin-top:10px; border-top:1px solid var(--border); padding-top:10px; font-weight:700;">
-        <span>Total flota</span><span>€${(totales.facturado-totales.gastosTotal).toFixed(2)}</span>
-      </div>
-    ` : ''}
-  </div>`;
 }
 
 /* ---------- RENDER ---------- */
@@ -655,23 +480,20 @@ function render(){
           `).join('')
         }
       </div>
-      ${resumenFlotaHTML()}
       ` : ''}
-      ${nuevoViajeFormHTML()}
       <div class="card">
-        <div class="title" style="font-size:15px;">Mis viajes (${state.viajes.length})</div>
+        <div class="title" style="font-size:15px;">Prueba de conexión Firestore</div>
+        <div class="sub" style="margin-bottom:8px;">Añade un viaje de prueba y comprueba que aparece en la lista de abajo en tiempo real.</div>
+        <label>Importe (€)</label>
+        <input type="number" step="0.01" id="vt-importe" placeholder="0.00">
+        <button class="btn btn-primary" id="vt-btn">Añadir viaje de prueba</button>
+      </div>
+      <div class="card">
+        <div class="title" style="font-size:15px;">Viajes (${state.viajes.length})</div>
         ${state.viajes.length === 0 ? '<div class="sub">Todavía no hay viajes.</div>' :
           state.viajes.map(v => `
             <div class="entry">
-              <div class="entry-top">
-                <span>${v.fechaSalida}${v.fechaRetorno && v.fechaRetorno!==v.fechaSalida ? ' → '+v.fechaRetorno : ''}</span>
-                <span>€${(+v.facturado||0).toFixed(2)}</span>
-              </div>
-              <div class="entry-meta">
-                ${v.kmRetorno && v.kmSalida ? (v.kmRetorno-v.kmSalida)+' km · ' : ''}
-                gastos €${totalGastosViaje(v).toFixed(2)} ·
-                <span style="cursor:pointer; color:var(--danger);" onclick="borrarViaje('${v.id}')">eliminar</span>
-              </div>
+              <div class="entry-top"><span>€${(v.importe||0).toFixed(2)}</span><span>${v.fecha||''}</span></div>
             </div>
           `).join('')
         }
@@ -679,6 +501,11 @@ function render(){
       <button class="btn btn-danger" id="logout-btn">Cerrar sesión</button>
       <div class="error" style="${state.error ? 'display:block;' : ''}">${state.error}</div>
     `;
+    document.getElementById('vt-btn').onclick = async () => {
+      const importe = document.getElementById('vt-importe').value;
+      await anadirViajeTest(importe);
+      document.getElementById('vt-importe').value = '';
+    };
     document.getElementById('logout-btn').onclick = () => signOut(auth);
     const acBtn = document.getElementById('ac-btn');
     if(acBtn){
@@ -688,34 +515,6 @@ function render(){
         anadirConductor(nombre, clave);
       };
     }
-    const gvBtn = document.getElementById('gv-btn');
-    if(gvBtn){
-      gvBtn.onclick = () => {
-        guardarViaje({
-          fechaSalida: document.getElementById('gv-fecha-salida').value,
-          fechaRetorno: document.getElementById('gv-fecha-retorno').value,
-          kmSalida: document.getElementById('gv-km-salida').value,
-          kmRetorno: document.getElementById('gv-km-retorno').value,
-          gasoilLitros: document.getElementById('gv-gasoil-litros').value,
-          gasoilImporte: document.getElementById('gv-gasoil-importe').value,
-          adblueLitros: document.getElementById('gv-adblue-litros').value,
-          adblueImporte: document.getElementById('gv-adblue-importe').value,
-          peajes: document.getElementById('gv-peajes').value,
-          facturado: document.getElementById('gv-facturado').value,
-        });
-      };
-    }
-    document.querySelectorAll('.gasto-cat').forEach(elCat => {
-      elCat.onchange = (e) => { state.nuevoViajeGastos[+e.target.dataset.idx].categoria = e.target.value; };
-    });
-    document.querySelectorAll('.gasto-importe').forEach(elImp => {
-      elImp.oninput = (e) => { state.nuevoViajeGastos[+e.target.dataset.idx].importe = e.target.value; };
-    });
-    const addGastoBtn = document.getElementById('gv-add-gasto');
-    if(addGastoBtn) addGastoBtn.onclick = anadirLineaGasto;
-    document.querySelectorAll('.gasto-quitar').forEach(elQ => {
-      elQ.onclick = (e) => quitarLineaGasto(+e.target.dataset.idx);
-    });
     return;
   }
 }
